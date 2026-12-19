@@ -11,15 +11,21 @@ are conservatively excluded (default ``False``).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import json
+import os
+import platform as stdlib_platform
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass, field, fields
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Generic, Iterable, Mapping, Optional, TypeVar
+from typing import Any, Callable, Generic, Iterable, Iterator, Mapping, Optional, Sequence, TypeVar
 
 import torch
 
@@ -30,6 +36,7 @@ PLATFORM_CAPABILITIES_SCHEMA_VERSION = "rlkernel.platform.capabilities.v1"
 _T = TypeVar("_T")
 
 _UNKNOWN = "unknown"
+_DEFAULT_SUBPROCESS_TIMEOUT_SEC = 2.0
 
 _VALID_DEVICE_KINDS = frozenset(
     {
@@ -40,6 +47,19 @@ _VALID_DEVICE_KINDS = frozenset(
         DeviceType.CPU.value,
     }
 )
+
+_CANN_INSTALL_RELATIVE_PATHS = (
+    "ascend_toolkit_install.info",
+    "aarch64-linux/ascend_toolkit_install.info",
+    "x86_64-linux/ascend_toolkit_install.info",
+    "version.cfg",
+    "runtime/version.info",
+    "compiler/version.info",
+    "latest/version.cfg",
+)
+
+_DRIVER_VERSION_INFO_PATH = Path("/usr/local/Ascend/driver/version.info")
+_DEFAULT_ASCEND_TOOLKIT_ROOT = Path("/usr/local/Ascend/ascend-toolkit/latest")
 
 _GIB_BYTES = 1024**3
 
@@ -117,6 +137,27 @@ _VERSION_TUPLE_RE = re.compile(
     rf"(?:[._-]{_VERSION_QUALIFIER_TOKEN})*"
     rf"(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?",
     re.IGNORECASE,
+)
+
+
+_CANN_VERSION_INFO_KEYS: frozenset[str] = frozenset(
+    {
+        "version",
+        "cann_version",
+        "toolkit_version",
+        "toolkit_running_version",
+        "runtime_running_version",
+        "compiler_running_version",
+    }
+)
+_DRIVER_VERSION_INFO_KEYS: frozenset[str] = frozenset(
+    {
+        "version",
+        "driver_version",
+        "driverversion",
+        "software_version",
+        "software version",
+    }
 )
 
 
@@ -1351,6 +1392,122 @@ def filter_candidates(
     return CandidateFilterResult(eligible=tuple(eligible), excluded=tuple(excluded))
 
 
+# ---------------------------------------------------------------------------
+# Low-level safe probe helpers & injectable hooks
+# ---------------------------------------------------------------------------
+
+
+def _default_read_text(path: Path) -> Optional[str]:
+    try:
+        if not path.is_file():
+            return None
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return None
+
+
+def _default_run_command(cmd: Sequence[str], timeout_sec: float) -> Optional[str]:
+    if not cmd or shutil.which(cmd[0]) is None:
+        return None
+    try:
+        completed = subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except Exception:
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+def _extract_version_from_info_text(
+    text: str,
+    *,
+    allowed_keys: frozenset[str] = _CANN_VERSION_INFO_KEYS,
+) -> Optional[str]:
+    """Extract a version from Ascend ``*.info`` / ``version.cfg`` text.
+
+    Restricts key matching to exact ``allowed_keys`` for the target source,
+    enforces balanced quote-pair unwrapping, and validates whole values so
+    malformed values like ``Version=8.2garbage`` or ``Version="8.2`` are
+    rejected without falling through to unrelated fields.
+    """
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            key, val = line.split("=", 1)
+        elif ":" in line:
+            key, val = line.split(":", 1)
+        else:
+            continue
+        norm_key = key.strip().lower()
+        if norm_key not in allowed_keys:
+            continue
+
+        raw_val = _unwrap_balanced_quotes(val)
+        if raw_val is None:
+            if norm_key == "version":
+                return None
+            continue
+
+        candidate: Optional[str]
+        # Handle bracketed pair syntax like "[7.6.0.1.220:8.0.RC3]" -> validate every part
+        # as a whole version and prefer the trailing CANN tag.
+        if raw_val.startswith("[") and raw_val.endswith("]"):
+            inner = raw_val[1:-1].strip()
+            parts = [part.strip() for part in inner.split(":")]
+            validated = [_validate_whole_version_string(part) for part in parts]
+            candidate = (
+                validated[-1] if validated and all(v is not None for v in validated) else None
+            )
+        else:
+            candidate = _validate_whole_version_string(raw_val)
+
+        if candidate is None:
+            if norm_key == "version":
+                return None
+            continue
+        return candidate
+    return None
+
+
+def _parse_npu_smi_board_output(output: str) -> tuple[Optional[str], Optional[str]]:
+    """Parse driver and firmware versions from ``npu-smi info -t board`` output."""
+
+    driver_version: Optional[str] = None
+    firmware_version: Optional[str] = None
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        norm_key = key.strip().lower()
+        validated_val = _validate_whole_version_string(val)
+        if validated_val is None:
+            continue
+        if driver_version is None and norm_key in {"software version", "driver version"}:
+            driver_version = validated_val
+        elif firmware_version is None and norm_key == "firmware version":
+            firmware_version = validated_val
+    return driver_version, firmware_version
+
+
+def _parse_npu_smi_summary_driver(output: str) -> Optional[str]:
+    """Parse driver version from the header of ``npu-smi info``."""
+
+    match = re.search(r"\bVersion:\s*([^\s|]+)", output)
+    if match is None:
+        return None
+    return _validate_whole_version_string(match.group(1))
+
+
 def _gib_to_exact_bytes(gib: float) -> Optional[int]:
     """Convert a GiB threshold to exact integer bytes (ceiling, fail-closed on invalid input)."""
 
@@ -1361,6 +1518,1082 @@ def _gib_to_exact_bytes(gib: float) -> Optional[int]:
     if not dec.is_finite() or dec < 0:
         return None
     return int((dec * Decimal(_GIB_BYTES)).to_integral_value(rounding=ROUND_CEILING))
+
+
+@contextlib.contextmanager
+def _device_scope(ns: Any, idx: int) -> Iterator[bool]:
+    """Enter ``ns.device(idx)`` and yield whether target device context is confirmed.
+
+    Yields ``False`` (fail-closed) if switching to ``idx`` raises or if the
+    runtime exposes no device switcher while ``current_device()`` is not
+    confirmed to equal ``idx``.
+    """
+
+    current_idx: Optional[int] = None
+    cur_fn = getattr(ns, "current_device", None)
+    if callable(cur_fn):
+        try:
+            current_idx = int(cur_fn())
+        except Exception:
+            current_idx = None
+
+    device_ctx_fn = getattr(ns, "device", None)
+    if not callable(device_ctx_fn):
+        yield current_idx == idx
+        return
+
+    cm = None
+    try:
+        candidate = device_ctx_fn(idx)
+        if hasattr(candidate, "__enter__") and hasattr(candidate, "__exit__"):
+            cm = candidate
+    except Exception:
+        cm = None
+
+    if cm is None:
+        yield False
+        return
+
+    entered = False
+    try:
+        cm.__enter__()
+        entered = True
+    except Exception:
+        entered = False
+
+    if not entered:
+        yield False
+        return
+
+    confirmed = True
+    if callable(cur_fn):
+        try:
+            if int(cur_fn()) != idx:
+                confirmed = False
+        except Exception:
+            confirmed = False
+
+    try:
+        yield confirmed
+    finally:
+        try:
+            cm.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+def probe_visible_device_count(device_kind: str) -> int:
+    """Fast in-memory query for the current visible device count of ``device_kind``."""
+
+    kind = device_kind.strip().lower()
+    if kind == DeviceType.CPU.value:
+        return 1
+    if kind == DeviceType.NPU.value:
+        npu_ns = getattr(torch, "npu", None)
+        if npu_ns is not None:
+            try:
+                if not npu_ns.is_available():
+                    return 0
+                return max(int(npu_ns.device_count()), 0)
+            except Exception:
+                return 0
+        return 0
+    if kind in {DeviceType.CUDA.value, DeviceType.ROCM.value}:
+        try:
+            if not torch.cuda.is_available():
+                return 0
+            return max(int(torch.cuda.device_count()), 0)
+        except Exception:
+            return 0
+    if kind == DeviceType.MUSA.value:
+        musa_ns = getattr(torch, "musa", None)
+        if musa_ns is not None:
+            try:
+                if not musa_ns.is_available():
+                    return 0
+                return max(int(musa_ns.device_count()), 0)
+            except Exception:
+                return 0
+        return 0
+    return 0
+
+
+def resolve_current_device_index(device_kind: str) -> int:
+    """Resolve the active runtime device index for ``device_kind`` (never returns None)."""
+
+    kind = device_kind.strip().lower()
+    if kind == DeviceType.NPU.value:
+        npu_ns = getattr(torch, "npu", None)
+        if npu_ns is not None:
+            try:
+                return int(npu_ns.current_device())
+            except Exception:
+                return 0
+        return 0
+    if kind in {DeviceType.CUDA.value, DeviceType.ROCM.value}:
+        try:
+            return int(torch.cuda.current_device())
+        except Exception:
+            return 0
+    if kind == DeviceType.MUSA.value:
+        musa_ns = getattr(torch, "musa", None)
+        if musa_ns is not None:
+            try:
+                return int(musa_ns.current_device())
+            except Exception:
+                return 0
+        return 0
+    return 0
+
+
+def _call_optional_version_getter(
+    obj: Any,
+    attr_name: str,
+    *,
+    device_index: Optional[int] = None,
+) -> Optional[str]:
+    if obj is None:
+        return None
+    attr = getattr(obj, attr_name, None)
+    if attr is None:
+        return None
+    if callable(attr):
+        try:
+            return _clean_optional_str(attr())
+        except TypeError:
+            if device_index is not None:
+                try:
+                    return _clean_optional_str(attr(device_index))
+                except Exception:
+                    return None
+            return None
+        except Exception:
+            return None
+    return _clean_optional_str(attr)
+
+
+def _probe_runtime_cann_from_modules(torch_npu: Any) -> Optional[str]:
+    """Query live runtime CANN APIs ahead of static module attributes."""
+
+    torch_npu_ns = getattr(torch_npu, "npu", None) if torch_npu is not None else None
+    torch_npu_utils = getattr(torch_npu_ns, "utils", None) if torch_npu_ns is not None else None
+    torch_ns = getattr(torch, "npu", None)
+    torch_ns_utils = getattr(torch_ns, "utils", None) if torch_ns is not None else None
+    version_mod = getattr(torch_npu, "version", None) if torch_npu is not None else None
+
+    for obj, attr in (
+        (torch_npu_ns, "get_cann_version"),
+        (torch_npu_utils, "get_cann_version"),
+        (torch_ns, "get_cann_version"),
+        (torch_ns_utils, "get_cann_version"),
+        (torch_npu, "get_cann_version"),
+        (torch_npu_ns, "cann_version"),
+        (torch_ns, "cann_version"),
+        (version_mod, "cann"),
+        (version_mod, "cann_version"),
+        (torch_npu, "__cann_version__"),
+        (getattr(torch, "version", None), "cann"),
+    ):
+        found = _call_optional_version_getter(obj, attr)
+        if found is not None:
+            return found
+    return None
+
+
+def _call_cann_module_version_getter(
+    obj: Any,
+    attr_name: str,
+    module_name: str,
+) -> Optional[str]:
+    """Call ``get_cann_version(module_name)`` / ``get_cann_version(module=module_name)`` safely."""
+
+    if obj is None:
+        return None
+    fn = getattr(obj, attr_name, None)
+    if not callable(fn):
+        return None
+    for call in (
+        lambda: fn(module_name),
+        lambda: fn(module=module_name),
+    ):
+        try:
+            found = _clean_optional_str(call())
+            if found is not None:
+                return found
+        except TypeError:
+            continue
+        except Exception:
+            return None
+    return None
+
+
+def _probe_runtime_driver_firmware_from_modules(
+    torch_npu: Any,
+    *,
+    device_index: Optional[int] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Query live runtime NPU driver & firmware APIs ahead of files/CLI."""
+
+    torch_npu_ns = getattr(torch_npu, "npu", None) if torch_npu is not None else None
+    torch_npu_utils = getattr(torch_npu_ns, "utils", None) if torch_npu_ns is not None else None
+    torch_ns = getattr(torch, "npu", None)
+    torch_ns_utils = getattr(torch_ns, "utils", None) if torch_ns is not None else None
+    version_mod = getattr(torch_npu, "version", None) if torch_npu is not None else None
+
+    driver_version: Optional[str] = None
+    for obj, attr in (
+        (torch_npu_ns, "get_driver_version"),
+        (torch_npu_utils, "get_driver_version"),
+        (torch_ns, "get_driver_version"),
+        (torch_ns_utils, "get_driver_version"),
+        (torch_npu, "get_driver_version"),
+    ):
+        found = _call_optional_version_getter(obj, attr, device_index=device_index)
+        if found is not None:
+            driver_version = found
+            break
+
+    if driver_version is None:
+        for obj in (torch_npu_ns, torch_npu_utils, torch_ns, torch_ns_utils, torch_npu):
+            found = _call_cann_module_version_getter(obj, "get_cann_version", "DRIVER")
+            if found is not None:
+                driver_version = found
+                break
+
+    if driver_version is None:
+        for obj, attr in (
+            (torch_npu_ns, "driver_version"),
+            (torch_ns, "driver_version"),
+            (version_mod, "driver"),
+            (version_mod, "driver_version"),
+            (torch_npu, "__driver_version__"),
+        ):
+            found = _call_optional_version_getter(obj, attr, device_index=device_index)
+            if found is not None:
+                driver_version = found
+                break
+
+    firmware_version: Optional[str] = None
+    for obj, attr in (
+        (torch_npu_ns, "get_firmware_version"),
+        (torch_npu_utils, "get_firmware_version"),
+        (torch_ns, "get_firmware_version"),
+        (torch_ns_utils, "get_firmware_version"),
+        (torch_npu, "get_firmware_version"),
+    ):
+        found = _call_optional_version_getter(obj, attr, device_index=device_index)
+        if found is not None:
+            firmware_version = found
+            break
+
+    if firmware_version is None:
+        for obj in (torch_npu_ns, torch_npu_utils, torch_ns, torch_ns_utils, torch_npu):
+            found = _call_cann_module_version_getter(obj, "get_cann_version", "FIRMWARE")
+            if found is not None:
+                firmware_version = found
+                break
+
+    if firmware_version is None:
+        for obj, attr in (
+            (torch_npu_ns, "firmware_version"),
+            (torch_ns, "firmware_version"),
+            (version_mod, "firmware"),
+            (version_mod, "firmware_version"),
+            (torch_npu, "__firmware_version__"),
+        ):
+            found = _call_optional_version_getter(obj, attr, device_index=device_index)
+            if found is not None:
+                firmware_version = found
+                break
+
+    return driver_version, firmware_version
+
+
+def probe_runtime_cann_version() -> Optional[str]:
+    """Unified live-runtime CANN version probe (shared by DeviceContext and capabilities)."""
+
+    torch_npu: Any = None
+    try:
+        torch_npu = importlib.import_module("torch_npu")
+    except Exception:
+        torch_npu = None
+    return _probe_runtime_cann_from_modules(torch_npu)
+
+
+def probe_live_runtime_cache_tag(
+    device_kind: str,
+    device_index: int,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Fast in-memory runtime version tag used to keep DeviceContext cache coherent."""
+
+    if device_kind != DeviceType.NPU.value:
+        return (None, None, None)
+    torch_npu: Any = None
+    try:
+        torch_npu = importlib.import_module("torch_npu")
+    except Exception:
+        torch_npu = None
+    cann = _probe_runtime_cann_from_modules(torch_npu)
+    driver, firmware = _probe_runtime_driver_firmware_from_modules(
+        torch_npu,
+        device_index=device_index,
+    )
+    return (cann, driver, firmware)
+
+
+def _probe_torch_npu_module(*, device_index: Optional[int] = None) -> dict[str, Any]:
+    try:
+        torch_npu = importlib.import_module("torch_npu")
+    except Exception:
+        return {
+            "installed": False,
+            "version": None,
+            "cann_version": None,
+            "driver_version": None,
+            "firmware_version": None,
+            "npu_available": False,
+            "acl_graph_api_available": False,
+        }
+
+    version = _clean_optional_str(getattr(torch_npu, "__version__", None))
+    cann_version = _probe_runtime_cann_from_modules(torch_npu)
+    driver_version, firmware_version = _probe_runtime_driver_firmware_from_modules(
+        torch_npu,
+        device_index=device_index,
+    )
+
+    npu_ns = getattr(torch, "npu", None)
+    npu_available = False
+    try:
+        npu_available = bool(npu_ns is not None and npu_ns.is_available())
+    except Exception:
+        npu_available = False
+
+    acl_graph_api = bool(
+        npu_ns is not None
+        and (
+            hasattr(npu_ns, "NPUGraph")
+            or hasattr(npu_ns, "graph")
+            or hasattr(torch_npu, "NPUGraph")
+        )
+    )
+    return {
+        "installed": True,
+        "version": version,
+        "cann_version": cann_version,
+        "driver_version": driver_version,
+        "firmware_version": firmware_version,
+        "npu_available": npu_available,
+        "acl_graph_api_available": acl_graph_api,
+    }
+
+
+def _probe_cann_version_from_env_and_files(
+    *,
+    torch_npu_cann_version: Optional[str],
+    env: Mapping[str, str],
+    read_text: Callable[[Path], Optional[str]],
+) -> Optional[str]:
+    cleaned = _clean_optional_str(torch_npu_cann_version)
+    if cleaned is not None:
+        return cleaned
+
+    roots: list[Path] = []
+    for var in ("ASCEND_TOOLKIT_HOME", "ASCEND_HOME_PATH"):
+        val = _clean_optional_str(env.get(var))
+        if val is not None:
+            roots.append(Path(val))
+    opp_path = _clean_optional_str(env.get("ASCEND_OPP_PATH"))
+    if opp_path is not None:
+        roots.append(Path(opp_path).parent)
+    roots.append(_DEFAULT_ASCEND_TOOLKIT_ROOT)
+
+    seen: set[Path] = set()
+    for root in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        for rel in _CANN_INSTALL_RELATIVE_PATHS:
+            content = read_text(root / rel)
+            if not content:
+                continue
+            extracted = _extract_version_from_info_text(
+                content,
+                allowed_keys=_CANN_VERSION_INFO_KEYS,
+            )
+            if extracted is not None:
+                return extracted
+
+    for var in ("ASCEND_CANN_VERSION", "CANN_VERSION"):
+        val = _clean_optional_str(env.get(var))
+        if val is not None:
+            return val
+    return None
+
+
+def _probe_driver_and_firmware(
+    device_kind: str,
+    device_index: int,
+    *,
+    runtime_driver_version: Optional[str] = None,
+    runtime_firmware_version: Optional[str] = None,
+    index_valid: bool = True,
+    read_text: Callable[[Path], Optional[str]],
+    run_command: Callable[[Sequence[str], float], Optional[str]],
+    timeout_sec: float = _DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+) -> tuple[Optional[str], Optional[str]]:
+    if device_kind != DeviceType.NPU.value:
+        return None, None
+
+    driver_version: Optional[str] = _clean_optional_str(runtime_driver_version)
+    firmware_version: Optional[str] = _clean_optional_str(runtime_firmware_version)
+
+    if not index_valid:
+        return driver_version, firmware_version
+
+    if driver_version is None:
+        driver_info_text = read_text(_DRIVER_VERSION_INFO_PATH)
+        if driver_info_text:
+            driver_version = _extract_version_from_info_text(
+                driver_info_text,
+                allowed_keys=_DRIVER_VERSION_INFO_KEYS,
+            )
+
+    if driver_version is None or firmware_version is None:
+        board_out = run_command(
+            ("npu-smi", "info", "-t", "board", "-i", str(device_index)),
+            timeout_sec,
+        )
+        if board_out:
+            smi_driver, smi_firmware = _parse_npu_smi_board_output(board_out)
+            if driver_version is None:
+                driver_version = smi_driver
+            if firmware_version is None:
+                firmware_version = smi_firmware
+
+    if driver_version is None:
+        summary_out = run_command(("npu-smi", "info"), timeout_sec)
+        if summary_out:
+            driver_version = _parse_npu_smi_summary_driver(summary_out)
+
+    return driver_version, firmware_version
+
+
+def _probe_distributed_backends(device_kind: str, *, torch_npu_installed: bool) -> dict[str, Any]:
+    backends: set[str] = set()
+    hccl_available = False
+    nccl_available = False
+    try:
+        dist = torch.distributed
+        if not dist.is_available():
+            return {
+                "hccl_available": False,
+                "nccl_available": False,
+                "distributed_backends": (),
+            }
+        if getattr(dist, "is_gloo_available", lambda: False)():
+            backends.add("gloo")
+        if getattr(dist, "is_nccl_available", lambda: False)():
+            nccl_available = True
+            backends.add("nccl")
+
+        is_hccl_fn = getattr(dist, "is_hccl_available", None)
+        if callable(is_hccl_fn):
+            hccl_available = bool(is_hccl_fn())
+        elif device_kind == DeviceType.NPU.value and torch_npu_installed:
+            backend_cls = getattr(dist, "Backend", None)
+            plugins = getattr(backend_cls, "_plugins", {}) if backend_cls is not None else {}
+            if "hccl" in plugins or hasattr(backend_cls, "HCCL"):
+                hccl_available = True
+
+        if hccl_available:
+            backends.add("hccl")
+    except Exception:
+        return {
+            "hccl_available": False,
+            "nccl_available": False,
+            "distributed_backends": (),
+        }
+
+    return {
+        "hccl_available": hccl_available,
+        "nccl_available": nccl_available,
+        "distributed_backends": tuple(sorted(backends)),
+    }
+
+
+def _probe_native_extensions() -> dict[str, bool]:
+    result: dict[str, bool] = {}
+    for key, module_name in (("_C", "rl_engine._C"), ("_C_npu", "rl_engine._C_npu")):
+        try:
+            importlib.import_module(module_name)
+            result[key] = True
+        except Exception:
+            result[key] = False
+    return result
+
+
+def _default_detect_device_kind(torch_npu_info: Mapping[str, Any]) -> str:
+    try:
+        importlib.import_module("torch_musa")
+        if hasattr(torch, "musa") and torch.musa.is_available():
+            return DeviceType.MUSA.value
+    except Exception:
+        pass
+
+    try:
+        if torch.cuda.is_available():
+            if getattr(torch.version, "hip", None) is not None:
+                return DeviceType.ROCM.value
+            return DeviceType.CUDA.value
+    except Exception:
+        pass
+
+    if torch_npu_info.get("npu_available"):
+        return DeviceType.NPU.value
+    return DeviceType.CPU.value
+
+
+def _default_probe_device(
+    device_kind: str,
+    device_index: Optional[int],
+) -> dict[str, Any]:
+    if device_kind == DeviceType.CPU.value:
+        arch = _clean_optional_str(stdlib_platform.machine()) or _UNKNOWN
+        proc = _clean_optional_str(stdlib_platform.processor()) or arch
+        idx = 0 if device_index is None else int(device_index)
+        if idx != 0:
+            return {
+                "raw_device_name": None,
+                "soc_version": None,
+                "architecture": _UNKNOWN,
+                "device_index": idx,
+                "visible_device_count": 1,
+                "total_memory_bytes": None,
+                "compute_capability": None,
+                "backend_runtime_version": None,
+            }
+        return {
+            "raw_device_name": proc if proc != _UNKNOWN else "cpu",
+            "soc_version": None,
+            "architecture": arch.lower(),
+            "device_index": idx,
+            "visible_device_count": 1,
+            "total_memory_bytes": None,
+            "compute_capability": None,
+            "backend_runtime_version": None,
+        }
+
+    if device_kind == DeviceType.NPU.value:
+        npu_ns = getattr(torch, "npu", None)
+        count = 0
+        idx = 0 if device_index is None else int(device_index)
+        raw_name: Optional[str] = None
+        soc_version: Optional[str] = None
+        total_memory: Optional[int] = None
+        context_switch_failed = False
+
+        if npu_ns is not None:
+            is_avail = False
+            try:
+                is_avail = bool(npu_ns.is_available())
+            except Exception:
+                is_avail = False
+            if is_avail:
+                try:
+                    count = max(int(npu_ns.device_count()), 0)
+                except Exception:
+                    count = 0
+            if device_index is None and is_avail and count > 0:
+                try:
+                    idx = int(npu_ns.current_device())
+                except Exception:
+                    idx = 0
+            # Validate target index against visible devices before probing.
+            if is_avail and count > 0 and 0 <= idx < count:
+                with _device_scope(npu_ns, idx) as confirmed:
+                    if not confirmed:
+                        context_switch_failed = True
+                    else:
+                        try:
+                            getter = getattr(npu_ns, "get_soc_version", None)
+                            if callable(getter):
+                                soc_version = normalize_ascend_soc_version(getter())
+                        except Exception:
+                            soc_version = None
+                        try:
+                            getter = getattr(npu_ns, "get_device_name", None)
+                            if callable(getter):
+                                raw_name = _clean_optional_str(getter(idx))
+                        except Exception:
+                            raw_name = None
+                        try:
+                            prop_getter = getattr(npu_ns, "get_device_properties", None)
+                            if callable(prop_getter):
+                                props = prop_getter(idx)
+                                if raw_name is None:
+                                    raw_name = _clean_optional_str(getattr(props, "name", None))
+                                mem = getattr(props, "total_memory", None)
+                                if isinstance(mem, int) and mem > 0:
+                                    total_memory = mem
+                        except Exception:
+                            pass
+
+        return {
+            "raw_device_name": raw_name or soc_version,
+            "soc_version": soc_version,
+            "device_index": idx,
+            "visible_device_count": count,
+            "total_memory_bytes": total_memory,
+            "compute_capability": None,
+            "backend_runtime_version": None,
+            "context_switch_failed": context_switch_failed,
+        }
+
+    if device_kind in {DeviceType.CUDA.value, DeviceType.ROCM.value}:
+        count = 0
+        idx = 0 if device_index is None else int(device_index)
+        raw_name = None
+        total_memory = None
+        compute_capability = None
+        gcn_arch_name = None
+        context_switch_failed = False
+
+        is_avail = False
+        try:
+            is_avail = bool(torch.cuda.is_available())
+        except Exception:
+            is_avail = False
+        if is_avail:
+            try:
+                count = max(int(torch.cuda.device_count()), 0)
+            except Exception:
+                count = 0
+        if device_index is None and is_avail and count > 0:
+            try:
+                idx = int(torch.cuda.current_device())
+            except Exception:
+                idx = 0
+        if is_avail and count > 0 and 0 <= idx < count:
+            with _device_scope(torch.cuda, idx) as confirmed:
+                if not confirmed:
+                    context_switch_failed = True
+                else:
+                    try:
+                        raw_name = _clean_optional_str(torch.cuda.get_device_name(idx))
+                    except Exception:
+                        raw_name = None
+                    try:
+                        props = torch.cuda.get_device_properties(idx)
+                        mem = getattr(props, "total_memory", None)
+                        if isinstance(mem, int) and mem > 0:
+                            total_memory = mem
+                        gcn_arch_name = _clean_optional_str(getattr(props, "gcnArchName", None))
+                        if raw_name is None:
+                            raw_name = _clean_optional_str(getattr(props, "name", None))
+                    except Exception:
+                        pass
+                    if device_kind == DeviceType.CUDA.value:
+                        try:
+                            major, minor = torch.cuda.get_device_capability(idx)
+                            compute_capability = (int(major), int(minor))
+                        except Exception:
+                            compute_capability = None
+
+        runtime_ver = (
+            _clean_optional_str(getattr(torch.version, "hip", None))
+            if device_kind == DeviceType.ROCM.value
+            else _clean_optional_str(getattr(torch.version, "cuda", None))
+        )
+        return {
+            "raw_device_name": raw_name,
+            "soc_version": gcn_arch_name,
+            "gcn_arch_name": gcn_arch_name,
+            "device_index": idx,
+            "visible_device_count": count,
+            "total_memory_bytes": total_memory,
+            "compute_capability": compute_capability,
+            "backend_runtime_version": runtime_ver,
+            "context_switch_failed": context_switch_failed,
+        }
+
+    if device_kind == DeviceType.MUSA.value:
+        musa_ns = getattr(torch, "musa", None)
+        count = 0
+        idx = 0 if device_index is None else int(device_index)
+        raw_name = None
+        total_memory = None
+        arch_hint = None
+        context_switch_failed = False
+        if musa_ns is not None:
+            is_avail = False
+            try:
+                is_avail = bool(musa_ns.is_available())
+            except Exception:
+                is_avail = False
+            if is_avail:
+                try:
+                    count = max(int(musa_ns.device_count()), 0)
+                except Exception:
+                    count = 0
+            if device_index is None and is_avail and count > 0:
+                try:
+                    idx = int(musa_ns.current_device())
+                except Exception:
+                    idx = 0
+            if is_avail and count > 0 and 0 <= idx < count:
+                with _device_scope(musa_ns, idx) as confirmed:
+                    if not confirmed:
+                        context_switch_failed = True
+                    else:
+                        try:
+                            raw_name = _clean_optional_str(musa_ns.get_device_name(idx))
+                        except Exception:
+                            raw_name = None
+                        try:
+                            props = musa_ns.get_device_properties(idx)
+                            mem = getattr(props, "total_memory", None)
+                            if isinstance(mem, int) and mem > 0:
+                                total_memory = mem
+                            if raw_name is None:
+                                raw_name = _clean_optional_str(getattr(props, "name", None))
+                        except Exception:
+                            pass
+                        try:
+                            cap_getter = getattr(musa_ns, "get_device_capability", None)
+                            if callable(cap_getter):
+                                major, minor = cap_getter(idx)
+                                arch_hint = f"mp_{int(major)}{int(minor)}"
+                        except Exception:
+                            arch_hint = None
+        return {
+            "raw_device_name": raw_name,
+            "soc_version": arch_hint,
+            "device_index": idx,
+            "visible_device_count": count,
+            "total_memory_bytes": total_memory,
+            "compute_capability": None,
+            "backend_runtime_version": _clean_optional_str(getattr(torch.version, "musa", None)),
+            "context_switch_failed": context_switch_failed,
+        }
+
+    return {
+        "raw_device_name": None,
+        "soc_version": None,
+        "device_index": 0,
+        "visible_device_count": 0,
+        "total_memory_bytes": None,
+        "compute_capability": None,
+        "backend_runtime_version": None,
+    }
+
+
+def _default_probe_graph_capture(
+    device_kind: str,
+    *,
+    torch_npu_info: Mapping[str, Any],
+) -> bool:
+    if device_kind == DeviceType.NPU.value:
+        return bool(torch_npu_info.get("acl_graph_api_available", False))
+    if device_kind in {DeviceType.CUDA.value, DeviceType.ROCM.value}:
+        return hasattr(torch.cuda, "CUDAGraph")
+    return False
+
+
+@dataclass(frozen=True)
+class PlatformProbeHooks:
+    """Injectable probe hooks for deterministic testing without hardware side effects."""
+
+    detect_device_kind: Optional[Callable[[], str]] = None
+    probe_device: Optional[Callable[[str, Optional[int]], Mapping[str, Any]]] = None
+    probe_torch_npu: Optional[Callable[[], Mapping[str, Any]]] = None
+    probe_cann_version: Optional[Callable[[], Optional[str]]] = None
+    probe_driver_firmware: Optional[Callable[[str, int], tuple[Optional[str], Optional[str]]]] = (
+        None
+    )
+    probe_distributed: Optional[Callable[[str], Mapping[str, Any]]] = None
+    probe_native_extensions: Optional[Callable[[], Mapping[str, bool]]] = None
+    probe_graph_capture: Optional[Callable[[str], bool]] = None
+    python_version: Optional[str] = None
+    torch_version: Optional[str] = None
+    env: Optional[Mapping[str, str]] = None
+    run_command: Optional[Callable[[Sequence[str], float], Optional[str]]] = None
+    read_text: Optional[Callable[[Path], Optional[str]]] = None
+
+
+def detect_platform_capabilities(
+    *,
+    device_index: Optional[int] = None,
+    device_kind: Optional[str] = None,
+    probe_hooks: Optional[PlatformProbeHooks] = None,
+) -> PlatformCapabilities:
+    """Probe the current host and construct a deterministic capability snapshot.
+
+    Completely safe, fast, and deterministic on CPU-only machines (including
+    macOS). All external probes can be overridden cleanly via ``probe_hooks``.
+    When ``device_kind`` is explicitly pinned (e.g. ``"npu"``), unavailable
+    accelerators fail closed under that backend with ``visible_device_count=0``
+    and no capabilities granted rather than silently falling back to CPU.
+    """
+
+    hooks = probe_hooks or PlatformProbeHooks()
+    env = hooks.env if hooks.env is not None else os.environ
+    read_text = hooks.read_text or _default_read_text
+    run_command = hooks.run_command or _default_run_command
+
+    torch_npu_info = (
+        dict(hooks.probe_torch_npu())
+        if hooks.probe_torch_npu is not None
+        else _probe_torch_npu_module(device_index=device_index)
+    )
+
+    if device_kind is not None:
+        resolved_kind = device_kind.strip().lower()
+        if resolved_kind not in _VALID_DEVICE_KINDS:
+            raise ValueError(
+                f"unsupported device_kind {device_kind!r}; expected one of "
+                f"{sorted(_VALID_DEVICE_KINDS)}"
+            )
+    elif hooks.detect_device_kind is not None:
+        resolved_kind = hooks.detect_device_kind().strip().lower()
+        if resolved_kind not in _VALID_DEVICE_KINDS:
+            resolved_kind = DeviceType.CPU.value
+    else:
+        resolved_kind = _default_detect_device_kind(torch_npu_info)
+    device_kind = resolved_kind
+
+    raw_dev = (
+        dict(hooks.probe_device(device_kind, device_index))
+        if hooks.probe_device is not None
+        else _default_probe_device(device_kind, device_index)
+    )
+
+    resolved_index = int(raw_dev.get("device_index", 0 if device_index is None else device_index))
+    visible_count = int(raw_dev.get("visible_device_count", 0))
+    context_switch_failed = bool(raw_dev.get("context_switch_failed", False))
+    if device_kind == DeviceType.CPU.value:
+        effective_visible_count = max(visible_count, 1)
+        index_valid = 0 <= resolved_index < effective_visible_count
+    else:
+        effective_visible_count = max(visible_count, 0)
+        index_valid = effective_visible_count > 0 and 0 <= resolved_index < effective_visible_count
+
+    probe_valid = index_valid and not context_switch_failed
+
+    total_memory_bytes = raw_dev.get("total_memory_bytes")
+    if not isinstance(total_memory_bytes, int) or total_memory_bytes <= 0:
+        total_memory_bytes = None
+
+    raw_device_name_opt = _clean_optional_str(raw_dev.get("raw_device_name"))
+    raw_device_name = raw_device_name_opt or _UNKNOWN
+    raw_soc_version = raw_dev.get("soc_version")
+    soc_version = (
+        normalize_ascend_soc_version(raw_soc_version)
+        if device_kind == DeviceType.NPU.value
+        else _clean_optional_str(raw_soc_version)
+    )
+    compute_capability = raw_dev.get("compute_capability")
+    if compute_capability is not None:
+        compute_capability = (int(compute_capability[0]), int(compute_capability[1]))
+
+    if not probe_valid:
+        device = DeviceIdentity(
+            device_kind=device_kind,
+            raw_device_name=_UNKNOWN,
+            soc_model=_UNKNOWN,
+            chip_family=_UNKNOWN,
+            architecture=_UNKNOWN,
+            generation=_UNKNOWN,
+            is_known_soc=False,
+            device_index=resolved_index,
+            visible_device_count=effective_visible_count,
+            total_memory_bytes=None,
+            compute_capability=None,
+        )
+    elif device_kind == DeviceType.NPU.value:
+        ascend_profile = classify_ascend_soc(raw_device_name_opt, raw_soc_version)
+        device = DeviceIdentity(
+            device_kind=device_kind,
+            raw_device_name=raw_device_name,
+            soc_model=ascend_profile.soc_model,
+            chip_family=ascend_profile.chip_family,
+            architecture=ascend_profile.architecture,
+            generation=ascend_profile.generation,
+            is_known_soc=ascend_profile.is_known_soc,
+            device_index=resolved_index,
+            visible_device_count=effective_visible_count,
+            total_memory_bytes=total_memory_bytes,
+            compute_capability=None,
+        )
+    elif device_kind == DeviceType.CUDA.value:
+        soc_model, family, arch, generation, is_known = _classify_cuda_device(
+            raw_device_name_opt,
+            compute_capability,
+        )
+        device = DeviceIdentity(
+            device_kind=device_kind,
+            raw_device_name=raw_device_name,
+            soc_model=soc_model,
+            chip_family=family,
+            architecture=arch,
+            generation=generation,
+            is_known_soc=is_known,
+            device_index=resolved_index,
+            visible_device_count=effective_visible_count,
+            total_memory_bytes=total_memory_bytes,
+            compute_capability=compute_capability,
+        )
+    elif device_kind == DeviceType.ROCM.value:
+        gcn_arch = _clean_optional_str(raw_dev.get("gcn_arch_name") or soc_version)
+        soc_model, family, arch, generation, is_known = _classify_rocm_device(
+            raw_device_name_opt,
+            gcn_arch,
+        )
+        device = DeviceIdentity(
+            device_kind=device_kind,
+            raw_device_name=raw_device_name,
+            soc_model=soc_model,
+            chip_family=family,
+            architecture=arch,
+            generation=generation,
+            is_known_soc=is_known,
+            device_index=resolved_index,
+            visible_device_count=effective_visible_count,
+            total_memory_bytes=total_memory_bytes,
+            compute_capability=None,
+        )
+    elif device_kind == DeviceType.MUSA.value:
+        soc_model, family, arch, generation, is_known = _classify_musa_device(
+            raw_device_name_opt,
+            soc_version,
+        )
+        device = DeviceIdentity(
+            device_kind=device_kind,
+            raw_device_name=raw_device_name,
+            soc_model=soc_model,
+            chip_family=family,
+            architecture=arch,
+            generation=generation,
+            is_known_soc=is_known,
+            device_index=resolved_index,
+            visible_device_count=effective_visible_count,
+            total_memory_bytes=total_memory_bytes,
+            compute_capability=None,
+        )
+    else:
+        cpu_arch = (
+            _clean_optional_str(raw_dev.get("architecture"))
+            or (_clean_optional_str(stdlib_platform.machine()) or _UNKNOWN).lower()
+        )
+        device = DeviceIdentity(
+            device_kind=DeviceType.CPU.value,
+            raw_device_name=raw_device_name_opt or "cpu",
+            soc_model="cpu",
+            chip_family="cpu",
+            architecture=cpu_arch,
+            generation="cpu",
+            is_known_soc=True,
+            device_index=resolved_index,
+            visible_device_count=effective_visible_count,
+            total_memory_bytes=total_memory_bytes,
+            compute_capability=None,
+        )
+
+    # Re-query live runtime driver/firmware for the resolved target device index
+    # when using the default torch_npu probe so device-specific runtime getters
+    # observe the validated target index.
+    if (
+        hooks.probe_torch_npu is None
+        and device_kind == DeviceType.NPU.value
+        and probe_valid
+        and resolved_index != device_index
+    ):
+        torch_npu_info = _probe_torch_npu_module(device_index=resolved_index)
+
+    cann_version = (
+        _clean_optional_str(hooks.probe_cann_version())
+        if hooks.probe_cann_version is not None
+        else _probe_cann_version_from_env_and_files(
+            torch_npu_cann_version=_clean_optional_str(torch_npu_info.get("cann_version")),
+            env=env,
+            read_text=read_text,
+        )
+    )
+
+    if hooks.probe_driver_firmware is not None:
+        raw_drv, raw_fw = hooks.probe_driver_firmware(device_kind, resolved_index)
+        driver_version = _clean_optional_str(raw_drv)
+        firmware_version = _clean_optional_str(raw_fw)
+    else:
+        driver_version, firmware_version = _probe_driver_and_firmware(
+            device_kind,
+            resolved_index,
+            runtime_driver_version=_clean_optional_str(torch_npu_info.get("driver_version")),
+            runtime_firmware_version=_clean_optional_str(torch_npu_info.get("firmware_version")),
+            index_valid=probe_valid,
+            read_text=read_text,
+            run_command=run_command,
+        )
+
+    dist_info = (
+        dict(hooks.probe_distributed(device_kind))
+        if hooks.probe_distributed is not None
+        else _probe_distributed_backends(
+            device_kind,
+            torch_npu_installed=bool(torch_npu_info.get("installed", False)),
+        )
+    )
+
+    ext_info = (
+        dict(hooks.probe_native_extensions())
+        if hooks.probe_native_extensions is not None
+        else _probe_native_extensions()
+    )
+
+    graph_api_available = (
+        bool(hooks.probe_graph_capture(device_kind))
+        if hooks.probe_graph_capture is not None
+        else _default_probe_graph_capture(device_kind, torch_npu_info=torch_npu_info)
+    )
+
+    backend_runtime_version = _clean_optional_str(raw_dev.get("backend_runtime_version"))
+    if backend_runtime_version is None and device_kind == DeviceType.NPU.value:
+        backend_runtime_version = cann_version
+
+    software = SoftwareStackInfo(
+        python_version=hooks.python_version or stdlib_platform.python_version(),
+        torch_version=hooks.torch_version or str(torch.__version__),
+        torch_npu_version=_clean_optional_str(torch_npu_info.get("version")),
+        cann_version=cann_version,
+        driver_version=driver_version,
+        firmware_version=firmware_version,
+        backend_runtime_version=backend_runtime_version,
+        hccl_available=bool(dist_info.get("hccl_available", False)),
+        nccl_available=bool(dist_info.get("nccl_available", False)),
+        distributed_backends=tuple(dist_info.get("distributed_backends", ())),
+        native_c_available=bool(ext_info.get("_C", False)),
+        native_c_npu_available=bool(ext_info.get("_C_npu", False)),
+        native_extensions=ext_info,
+    )
+
+    flags = derive_capabilities(
+        device,
+        software,
+        acl_graph_api_available=(
+            graph_api_available if device_kind == DeviceType.NPU.value else False
+        ),
+        cuda_graph_api_available=(
+            graph_api_available
+            if device_kind in {DeviceType.CUDA.value, DeviceType.ROCM.value}
+            else False
+        ),
+    )
+
+    return PlatformCapabilities(
+        device=device,
+        software=software,
+        capabilities=flags,
+    )
 
 
 __all__ = [
@@ -1375,12 +2608,18 @@ __all__ = [
     "KNOWN_CAPABILITY_NAMES",
     "PLATFORM_CAPABILITIES_SCHEMA_VERSION",
     "PlatformCapabilities",
+    "PlatformProbeHooks",
     "SoftwareStackInfo",
     "check_capabilities",
     "classify_ascend_soc",
     "derive_capabilities",
+    "detect_platform_capabilities",
     "filter_candidates",
     "normalize_ascend_soc_version",
     "parse_version_tuple",
+    "probe_live_runtime_cache_tag",
+    "probe_runtime_cann_version",
+    "probe_visible_device_count",
+    "resolve_current_device_index",
     "version_at_least",
 ]

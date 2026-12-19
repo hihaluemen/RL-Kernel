@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Device discovery, SoC classification, software-stack schema, and capability checks."""
+"""Device discovery, SoC classification, software-stack probing, and capability checks."""
 
 from __future__ import annotations
 
@@ -20,21 +20,34 @@ from rl_engine.platforms.capabilities import (
     DeviceIdentity,
     ExcludedCandidate,
     PlatformCapabilities,
+    PlatformProbeHooks,
     SoftwareStackInfo,
     check_capabilities,
     classify_ascend_soc,
     derive_capabilities,
+    detect_platform_capabilities,
     filter_candidates,
     normalize_ascend_soc_version,
     parse_version_tuple,
+    probe_live_runtime_cache_tag,
+    probe_runtime_cann_version,
+    probe_visible_device_count,
+    resolve_current_device_index,
     version_at_least,
 )
 from rl_engine.platforms.constants import BackendLib, Constants, DeviceType, PrecisionType
 
 if TYPE_CHECKING:
-    from rl_engine.platforms.device import DeviceContext, device_ctx, is_musa_available
+    from rl_engine.platforms.device import (
+        DeviceContext,
+        device_ctx,
+        get_platform_capabilities,
+        is_musa_available,
+    )
 
-_LAZY_DEVICE_EXPORTS = frozenset({"DeviceContext", "device_ctx", "is_musa_available"})
+_LAZY_DEVICE_EXPORTS = frozenset(
+    {"DeviceContext", "device_ctx", "get_platform_capabilities", "is_musa_available"}
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -64,15 +77,22 @@ __all__ = [
     "KNOWN_CAPABILITY_NAMES",
     "PLATFORM_CAPABILITIES_SCHEMA_VERSION",
     "PlatformCapabilities",
+    "PlatformProbeHooks",
     "PrecisionType",
     "SoftwareStackInfo",
     "check_capabilities",
     "classify_ascend_soc",
     "derive_capabilities",
+    "detect_platform_capabilities",
     "device_ctx",
     "filter_candidates",
+    "get_platform_capabilities",
     "is_musa_available",
     "normalize_ascend_soc_version",
     "parse_version_tuple",
+    "probe_live_runtime_cache_tag",
+    "probe_runtime_cann_version",
+    "probe_visible_device_count",
+    "resolve_current_device_index",
     "version_at_least",
 ]

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Unit tests for chip, SoC, software-stack schema, and fail-closed capability filtering."""
+"""Unit tests for chip, SoC, software-stack, and fail-closed capability detection."""
 
 from __future__ import annotations
 
@@ -9,12 +9,15 @@ import json
 import subprocess
 import sys
 from enum import IntEnum
+from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Optional
 
 import pytest
+import torch
 
 import rl_engine.platforms as platforms_pkg
+import rl_engine.platforms.device as device_module
 from rl_engine.platforms import (
     PLATFORM_CAPABILITIES_SCHEMA_VERSION,
     CapabilityFlags,
@@ -23,12 +26,15 @@ from rl_engine.platforms import (
     DeviceIdentity,
     DeviceType,
     PlatformCapabilities,
+    PlatformProbeHooks,
     SoftwareStackInfo,
     check_capabilities,
     classify_ascend_soc,
     derive_capabilities,
+    detect_platform_capabilities,
     device_ctx,
     filter_candidates,
+    get_platform_capabilities,
     normalize_ascend_soc_version,
     parse_version_tuple,
     version_at_least,
@@ -45,10 +51,10 @@ from rl_engine.platforms.constants import Constants, constants
 GIB = 1024**3
 
 
-def _make_ascend_caps(
+def _make_ascend_hooks(
     *,
     raw_device_name: str = "Ascend910B2C",
-    soc_version: Optional[str | int | IntEnum] = None,
+    soc_version: Optional[str] = None,
     device_index: int = 0,
     visible_device_count: int = 8,
     total_memory_bytes: Optional[int] = 64 * GIB,
@@ -62,37 +68,110 @@ def _make_ascend_caps(
     native_c_npu: bool = True,
     native_c: bool = False,
     acl_graph_api: bool = True,
-) -> PlatformCapabilities:
-    profile = classify_ascend_soc(raw_device_name, soc_version)
-    device = DeviceIdentity(
-        device_kind="npu",
-        raw_device_name=raw_device_name,
-        soc_model=profile.soc_model,
-        chip_family=profile.chip_family,
-        architecture=profile.architecture,
-        generation=profile.generation,
-        is_known_soc=profile.is_known_soc,
-        device_index=device_index,
-        visible_device_count=visible_device_count,
-        total_memory_bytes=total_memory_bytes,
-    )
-    software = SoftwareStackInfo(
+) -> PlatformProbeHooks:
+    return PlatformProbeHooks(
+        detect_device_kind=lambda: "npu",
+        probe_device=lambda kind, idx: {
+            "raw_device_name": raw_device_name,
+            "soc_version": soc_version,
+            "device_index": device_index if idx is None else idx,
+            "visible_device_count": visible_device_count,
+            "total_memory_bytes": total_memory_bytes,
+            "compute_capability": None,
+            "backend_runtime_version": None,
+        },
+        probe_torch_npu=lambda: {
+            "installed": torch_npu_version is not None,
+            "version": torch_npu_version,
+            "cann_version": cann_version,
+            "npu_available": True,
+            "acl_graph_api_available": acl_graph_api,
+        },
+        probe_cann_version=lambda: cann_version,
+        probe_driver_firmware=lambda kind, idx: (driver_version, firmware_version),
+        probe_distributed=lambda kind: {
+            "hccl_available": hccl_available,
+            "nccl_available": False,
+            "distributed_backends": ("hccl", "gloo") if hccl_available else ("gloo",),
+        },
+        probe_native_extensions=lambda: {"_C": native_c, "_C_npu": native_c_npu},
+        probe_graph_capture=lambda kind: acl_graph_api,
         python_version=python_version,
         torch_version=torch_version,
-        torch_npu_version=torch_npu_version,
-        cann_version=cann_version,
-        driver_version=driver_version,
-        firmware_version=firmware_version,
-        backend_runtime_version=cann_version,
-        hccl_available=hccl_available,
-        nccl_available=False,
-        distributed_backends=("hccl", "gloo") if hccl_available else ("gloo",),
-        native_c_available=native_c,
-        native_c_npu_available=native_c_npu,
-        native_extensions={"_C": native_c, "_C_npu": native_c_npu},
     )
-    flags = derive_capabilities(device, software, acl_graph_api_available=acl_graph_api)
-    return PlatformCapabilities(device=device, software=software, capabilities=flags)
+
+
+def _make_ascend_caps(**kwargs: Any) -> PlatformCapabilities:
+    return detect_platform_capabilities(probe_hooks=_make_ascend_hooks(**kwargs))
+
+
+class TestLocalPlatformDetection:
+    def test_real_local_detection_is_safe_and_deterministic(self):
+        first = detect_platform_capabilities()
+        second = detect_platform_capabilities()
+
+        assert isinstance(first, PlatformCapabilities)
+        assert first.schema_version == PLATFORM_CAPABILITIES_SCHEMA_VERSION
+        assert first.device_kind in {"cpu", "cuda", "rocm", "musa", "npu"}
+        assert first.software.python_version
+        assert first.software.torch_version == str(torch.__version__)
+        assert first.to_dict() == second.to_dict()
+        assert first.to_json() == second.to_json()
+        assert first.fingerprint() == second.fingerprint()
+        assert first.cache_key() == second.cache_key()
+        assert len(first.fingerprint()) == 64
+
+        parsed = json.loads(first.to_json())
+        assert parsed == first.to_dict()
+        assert parsed["cache_key"] == first.cache_key()
+        assert parsed["fingerprint"] == first.fingerprint()
+
+    def test_cpu_only_path_excludes_accelerator_capabilities(self):
+        hooks = PlatformProbeHooks(
+            detect_device_kind=lambda: "cpu",
+            probe_torch_npu=lambda: {
+                "installed": False,
+                "version": None,
+                "cann_version": None,
+                "npu_available": False,
+                "acl_graph_api_available": False,
+            },
+            probe_cann_version=lambda: None,
+            probe_distributed=lambda kind: {
+                "hccl_available": False,
+                "nccl_available": False,
+                "distributed_backends": ("gloo",),
+            },
+            probe_native_extensions=lambda: {"_C": False, "_C_npu": False},
+            probe_graph_capture=lambda kind: False,
+        )
+        caps = detect_platform_capabilities(probe_hooks=hooks)
+
+        assert caps.device.device_kind == "cpu"
+        assert caps.device.soc_model == "cpu"
+        assert caps.device.chip_family == "cpu"
+        assert caps.device.is_known_soc is True
+        assert caps.device.total_memory_bytes is None
+        assert caps.device.memory_gb is None
+        assert caps.software.driver_version is None
+        assert caps.software.firmware_version is None
+        assert caps.supports("fp32") is True
+        assert caps.supports("bf16") is True
+        assert caps.supports("fp16") is True
+        for acc_cap in (
+            "fp8",
+            "cube_gemm",
+            "supernode_interconnect",
+            "hccl",
+            "nccl",
+            "acl_graph_capture",
+            "cuda_graph_capture",
+            "native_npu_ops",
+            "native_gpu_ops",
+            "multi_node",
+            "multi_device",
+        ):
+            assert caps.supports(acc_cap) is False, f"CPU should not support {acc_cap}"
 
 
 class TestAscendSocClassificationAndCapabilities:
@@ -272,6 +351,147 @@ class TestSoftwareVersionExtractionAndFallbacks:
 
         for bad_val in ("8.2garbage", "junk8.2", '"8.2garbage"', "N/A", None):
             assert _validate_whole_version_string(bad_val) is None
+
+    def test_cann_and_driver_extraction_from_files_and_npu_smi(self):
+        fake_files: dict[str, str] = {
+            "/opt/ascend/toolkit/aarch64-linux/ascend_toolkit_install.info": (
+                "package_name=Ascend-cann-toolkit\nversion=8.1.RC1\narch=aarch64\n"
+            ),
+            "/usr/local/Ascend/driver/version.info": "Version=24.1.rc3\n",
+        }
+        board_output = (
+            "        NPU ID                         : 0\n"
+            "        Product Name                   : Atlas 800T A2\n"
+            "        Software Version               : 24.1.rc3\n"
+            "        Firmware Version               : 7.5.0.1.129\n"
+        )
+
+        def fake_read_text(path: Path) -> Optional[str]:
+            return fake_files.get(str(path))
+
+        def fake_run_command(cmd, timeout_sec):
+            if list(cmd)[:4] == ["npu-smi", "info", "-t", "board"]:
+                return board_output
+            return None
+
+        hooks = PlatformProbeHooks(
+            detect_device_kind=lambda: "npu",
+            probe_device=lambda kind, idx: {
+                "raw_device_name": "Ascend910B3",
+                "soc_version": "Ascend910B3",
+                "device_index": 0,
+                "visible_device_count": 4,
+                "total_memory_bytes": 64 * GIB,
+            },
+            probe_torch_npu=lambda: {
+                "installed": True,
+                "version": "2.5.1",
+                "cann_version": None,
+                "npu_available": True,
+                "acl_graph_api_available": True,
+            },
+            probe_distributed=lambda kind: {
+                "hccl_available": True,
+                "nccl_available": False,
+                "distributed_backends": ("hccl", "gloo"),
+            },
+            probe_native_extensions=lambda: {"_C": False, "_C_npu": True},
+            env={"ASCEND_TOOLKIT_HOME": "/opt/ascend/toolkit"},
+            read_text=fake_read_text,
+            run_command=fake_run_command,
+            python_version="3.11.9",
+            torch_version="2.5.1",
+        )
+
+        caps = detect_platform_capabilities(probe_hooks=hooks)
+        assert caps.software.cann_version == "8.1.RC1"
+        assert caps.software.backend_runtime_version == "8.1.RC1"
+        assert caps.software.driver_version == "24.1.rc3"
+        assert caps.software.firmware_version == "7.5.0.1.129"
+        assert caps.software.torch_npu_version == "2.5.1"
+        assert caps.supports("acl_graph_capture") is True
+
+    def test_cann_version_cfg_bracketed_syntax_and_npu_smi_summary_fallback(self):
+        fake_files = {
+            "/opt/ascend/version.cfg": (
+                "[version]\nruntime_running_version=[7.6.0.1.220:8.0.RC3]\n"
+            ),
+        }
+        summary_output = (
+            "+--------------------------------------------------------------------+\n"
+            "| npu-smi 24.1.rc2                 Version: 24.1.rc2                 |\n"
+            "+--------------------------------------------------------------------+\n"
+        )
+
+        hooks = PlatformProbeHooks(
+            detect_device_kind=lambda: "npu",
+            probe_device=lambda kind, idx: {
+                "raw_device_name": "Ascend910B4",
+                "device_index": 0,
+                "visible_device_count": 1,
+                "total_memory_bytes": 32 * GIB,
+            },
+            probe_torch_npu=lambda: {
+                "installed": True,
+                "version": "2.4.0",
+                "cann_version": None,
+                "npu_available": True,
+                "acl_graph_api_available": True,
+            },
+            probe_distributed=lambda kind: {
+                "hccl_available": False,
+                "nccl_available": False,
+                "distributed_backends": (),
+            },
+            probe_native_extensions=lambda: {"_C": False, "_C_npu": False},
+            env={"ASCEND_HOME_PATH": "/opt/ascend"},
+            read_text=lambda p: fake_files.get(str(p)),
+            run_command=lambda cmd, timeout: (
+                summary_output if list(cmd) == ["npu-smi", "info"] else None
+            ),
+        )
+
+        caps = detect_platform_capabilities(probe_hooks=hooks)
+        assert caps.software.cann_version == "8.0.RC3"
+        assert caps.software.driver_version == "24.1.rc2"
+        assert caps.software.firmware_version is None
+        assert caps.device.memory_gb == 32.0
+
+    def test_missing_metadata_and_failed_commands_never_crash(self):
+        hooks = PlatformProbeHooks(
+            detect_device_kind=lambda: "npu",
+            probe_device=lambda kind, idx: {
+                "raw_device_name": "Ascend910B2C",
+                "device_index": 0,
+                "visible_device_count": 1,
+                "total_memory_bytes": None,
+            },
+            probe_torch_npu=lambda: {
+                "installed": False,
+                "version": None,
+                "cann_version": None,
+                "npu_available": True,
+                "acl_graph_api_available": False,
+            },
+            probe_distributed=lambda kind: {
+                "hccl_available": False,
+                "nccl_available": False,
+                "distributed_backends": (),
+            },
+            probe_native_extensions=lambda: {"_C": False, "_C_npu": False},
+            env={},
+            read_text=lambda p: None,
+            run_command=lambda cmd, timeout: None,
+        )
+
+        caps = detect_platform_capabilities(probe_hooks=hooks)
+        assert caps.software.cann_version is None
+        assert caps.software.driver_version is None
+        assert caps.software.firmware_version is None
+        assert caps.software.torch_npu_version is None
+        assert caps.device.memory_gb is None
+        assert caps.supports("acl_graph_capture") is False
+        assert caps.supports("native_npu_ops") is False
 
 
 class TestCapabilityFilteringAndFailClosedExclusion:
@@ -567,9 +787,378 @@ class TestOtherPlatformsAndBackwardsCompatibility:
         assert isinstance(device_ctx, DeviceContext)
         assert constants.DeviceType is DeviceType
 
+    def test_cuda_and_rocm_capabilities_via_hooks(self):
+        h100 = detect_platform_capabilities(
+            probe_hooks=PlatformProbeHooks(
+                detect_device_kind=lambda: "cuda",
+                probe_device=lambda kind, idx: {
+                    "raw_device_name": "NVIDIA H100 80GB HBM3",
+                    "device_index": 0,
+                    "visible_device_count": 8,
+                    "total_memory_bytes": 80 * GIB,
+                    "compute_capability": (9, 0),
+                    "backend_runtime_version": "12.4",
+                },
+                probe_torch_npu=lambda: {"installed": False, "npu_available": False},
+                probe_cann_version=lambda: None,
+                probe_distributed=lambda kind: {
+                    "hccl_available": False,
+                    "nccl_available": True,
+                    "distributed_backends": ("gloo", "nccl"),
+                },
+                probe_native_extensions=lambda: {"_C": True, "_C_npu": False},
+                probe_graph_capture=lambda kind: True,
+            )
+        )
+        assert h100.architecture == "sm90"
+        assert h100.supports("bf16") is True
+        assert h100.supports("fp8") is True
+        assert h100.supports("nccl") is True
+        assert h100.supports("cuda_graph_capture") is True
+        assert h100.supports("native_gpu_ops") is True
+        assert h100.supports("cube_gemm") is False
+        assert h100.supports("hccl") is False
+        assert h100.supports("native_npu_ops") is False
+
+        mi300x = detect_platform_capabilities(
+            probe_hooks=PlatformProbeHooks(
+                detect_device_kind=lambda: "rocm",
+                probe_device=lambda kind, idx: {
+                    "raw_device_name": "AMD Instinct MI300X",
+                    "gcn_arch_name": "gfx942:sramecc+:xnack-",
+                    "device_index": 0,
+                    "visible_device_count": 8,
+                    "total_memory_bytes": 192 * GIB,
+                    "backend_runtime_version": "6.2.41133",
+                },
+                probe_torch_npu=lambda: {"installed": False, "npu_available": False},
+                probe_cann_version=lambda: None,
+                probe_distributed=lambda kind: {
+                    "hccl_available": False,
+                    "nccl_available": True,
+                    "distributed_backends": ("gloo", "nccl"),
+                },
+                probe_native_extensions=lambda: {"_C": True, "_C_npu": False},
+                probe_graph_capture=lambda kind: True,
+            )
+        )
+        assert mi300x.architecture == "gfx942"
+        assert mi300x.chip_family == "amd_cdna3"
+        assert mi300x.supports("bf16") is True
+        assert mi300x.supports("fp8") is True
+        assert mi300x.supports("cube_gemm") is False
+
+    def test_backwards_compatibility_with_existing_platform_apis(self, monkeypatch):
+        assert platforms_pkg.device_ctx is device_ctx
+        assert constants.DeviceType is DeviceType
+        assert isinstance(device_ctx, DeviceContext)
+        assert isinstance(device_ctx.device, torch.device)
+        assert isinstance(device_ctx.device_type, str)
+        assert isinstance(device_ctx.is_rocm, bool)
+        assert isinstance(device_ctx.is_musa, bool)
+        assert isinstance(device_ctx.backend_version, str)
+        assert device_ctx.get_preferred_dtype() in {torch.float16, torch.bfloat16}
+
+        # Lazy capabilities property and convenience helper agree.
+        assert device_ctx.capabilities == get_platform_capabilities()
+
+        # Mocked NPU DeviceContext preserves existing attributes and populates CANN version.
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_version = ModuleType("torch_npu.version")
+        fake_version.cann = "8.0.RC3"  # type: ignore[attr-defined]
+        fake_torch_npu.version = fake_version  # type: ignore[attr-defined]
+
+        class FakeNpuRuntime:
+            @staticmethod
+            def is_available():
+                return True
+
+        class FakeNpuDevice:
+            type = "npu"
+
+        real_device = device_module.torch.device
+
+        def fake_device(value):
+            if value == "npu":
+                return FakeNpuDevice()
+            return real_device(value)
+
+        monkeypatch.setattr(device_module, "is_musa_available", lambda: False)
+        monkeypatch.setattr(device_module.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(device_module.torch, "npu", FakeNpuRuntime(), raising=False)
+        monkeypatch.setattr(device_module.torch, "device", fake_device)
+
+        ctx = DeviceContext()
+        assert ctx.device_type == "npu"
+        assert ctx.is_npu is True
+        assert ctx.is_rocm is False
+        assert ctx.is_musa is False
+        assert ctx.backend_version == "8.0.RC3"
+        assert ctx.get_preferred_dtype() == torch.float16
+
+        # Probe hooks passed to DeviceContext.get_capabilities override probing cleanly.
+        injected = ctx.get_capabilities(
+            probe_hooks=_make_ascend_hooks(raw_device_name="Ascend910B2C")
+        )
+        assert injected.soc_model == "ascend910b2c"
+        assert check_capabilities(injected, ["bf16", "cube_gemm"]).supported is True
+
+    def test_default_torch_npu_probe_path_and_direct_derive_capabilities(self, monkeypatch):
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_torch_npu.__version__ = "2.5.1.post1"  # type: ignore[attr-defined]
+        fake_version = ModuleType("torch_npu.version")
+        fake_version.cann = "8.0.RC3"  # type: ignore[attr-defined]
+        fake_torch_npu.version = fake_version  # type: ignore[attr-defined]
+
+        class FakeProps:
+            name = "Ascend910B2C"
+            total_memory = 64 * GIB
+
+        class FakeNpuNamespace:
+            NPUGraph = object
+
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 8
+
+            @staticmethod
+            def current_device():
+                return 2
+
+            @staticmethod
+            def get_soc_version():
+                return "Ascend910B2C"
+
+            @staticmethod
+            def get_device_name(idx):
+                return "Ascend910B2C"
+
+            @staticmethod
+            def get_device_properties(idx):
+                return FakeProps()
+
+        monkeypatch.setattr(device_module.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(device_module.torch, "npu", FakeNpuNamespace(), raising=False)
+
+        # Exercise default torch_npu & torch.npu device probing without overriding probe_device
+        # or probe_torch_npu, while keeping external command/filesystem/extension probes isolated.
+        caps = detect_platform_capabilities(
+            probe_hooks=PlatformProbeHooks(
+                probe_driver_firmware=lambda kind, idx: ("24.1.rc2", "7.3.0.1.231"),
+                probe_distributed=lambda kind: {
+                    "hccl_available": True,
+                    "nccl_available": False,
+                    "distributed_backends": ("gloo", "hccl"),
+                },
+                probe_native_extensions=lambda: {"_C": False, "_C_npu": True},
+                env={},
+            )
+        )
+        assert caps.device_kind == "npu"
+        assert caps.soc_model == "ascend910b2c"
+        assert caps.device.device_index == 2
+        assert caps.device.visible_device_count == 8
+        assert caps.device.memory_gb == 64.0
+        assert caps.software.torch_npu_version == "2.5.1.post1"
+        assert caps.software.cann_version == "8.0.RC3"
+        assert caps.supports("acl_graph_capture") is True
+        assert caps.supports("native_npu_ops") is True
+        assert caps.supports("fp8") is False
+
 
 class TestCodexReviewRegressions:
     """Explicit regression coverage for every Part 1 P1 and P2 review counterexample."""
+
+    def test_p1_1_active_device_switch_0_to_1_invalidates_default_cache(self, monkeypatch):
+        active_index = {"value": 0}
+        device_specs = {
+            0: ("Ascend910B2C", "Ascend910B2C", 64 * GIB),
+            1: ("Ascend910_9382", "Ascend910_9382", 128 * GIB),
+        }
+
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_torch_npu.__version__ = "2.5.1"  # type: ignore[attr-defined]
+        fake_npu_sub = ModuleType("torch_npu.npu")
+        fake_npu_sub.get_cann_version = lambda: "8.1.RC1"  # type: ignore[attr-defined]
+        fake_npu_sub.get_driver_version = lambda: "24.1.rc2"  # type: ignore[attr-defined]
+        fake_torch_npu.npu = fake_npu_sub  # type: ignore[attr-defined]
+
+        class FakeDeviceScope:
+            def __init__(self, idx: int):
+                self._idx = idx
+                self._prev = active_index["value"]
+
+            def __enter__(self):
+                self._prev = active_index["value"]
+                active_index["value"] = self._idx
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                active_index["value"] = self._prev
+                return False
+
+        class FakeProps:
+            def __init__(self, name: str, total_memory: int):
+                self.name = name
+                self.total_memory = total_memory
+
+        class FakeNpuRuntime:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 2
+
+            @staticmethod
+            def current_device():
+                return active_index["value"]
+
+            @staticmethod
+            def set_device(idx: int):
+                active_index["value"] = idx
+
+            @staticmethod
+            def device(idx: int):
+                return FakeDeviceScope(idx)
+
+            @staticmethod
+            def get_soc_version():
+                return device_specs[active_index["value"]][1]
+
+            @staticmethod
+            def get_device_name(idx: int):
+                return device_specs[idx][0]
+
+            @staticmethod
+            def get_device_properties(idx: int):
+                name, _, mem = device_specs[idx]
+                return FakeProps(name, mem)
+
+        class FakeNpuDevice:
+            type = "npu"
+
+        real_device = device_module.torch.device
+        monkeypatch.setattr(device_module, "is_musa_available", lambda: False)
+        monkeypatch.setattr(device_module.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(device_module.torch, "npu", FakeNpuRuntime(), raising=False)
+        monkeypatch.setattr(
+            device_module.torch,
+            "device",
+            lambda value: FakeNpuDevice() if value == "npu" else real_device(value),
+        )
+
+        ctx = DeviceContext()
+        caps_0 = ctx.get_capabilities()
+        assert caps_0.device.device_index == 0
+        assert caps_0.soc_model == "ascend910b2c"
+        assert caps_0.device.memory_gb == 64.0
+        assert caps_0.supports("supernode_interconnect") is False
+
+        # Switch active device 0 -> 1 without passing device_index or refresh=True.
+        FakeNpuRuntime.set_device(1)
+        caps_1 = ctx.get_capabilities()
+        assert caps_1.device.device_index == 1
+        assert caps_1.soc_model == "ascend910_9382"
+        assert caps_1.device.memory_gb == 128.0
+        assert caps_1.supports("supernode_interconnect") is True
+        assert caps_1.cache_key() != caps_0.cache_key()
+
+        # Verify cache keys never store raw None.
+        assert all(key[1] is not None for key in ctx._capabilities_cache)
+
+    def test_p1_2a_invalid_device_index_99_with_2_devices_fails_closed(self, monkeypatch):
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_torch_npu.__version__ = "2.5.1"  # type: ignore[attr-defined]
+        fake_npu_sub = ModuleType("torch_npu.npu")
+        fake_npu_sub.get_cann_version = lambda: "8.2.RC1"  # type: ignore[attr-defined]
+        fake_torch_npu.npu = fake_npu_sub  # type: ignore[attr-defined]
+
+        probed_out_of_range = {"called": False}
+
+        class FakeProps:
+            name = "Ascend910B2C"
+            total_memory = 64 * GIB
+
+        class FakeNpuRuntime:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 2
+
+            @staticmethod
+            def current_device():
+                return 0
+
+            @staticmethod
+            def get_soc_version():
+                probed_out_of_range["called"] = True
+                return "Ascend910B2C"
+
+            @staticmethod
+            def get_device_name(idx: int):
+                if idx >= 2:
+                    raise RuntimeError("invalid device index")
+                return "Ascend910B2C"
+
+            @staticmethod
+            def get_device_properties(idx: int):
+                if idx >= 2:
+                    raise RuntimeError("invalid device index")
+                return FakeProps()
+
+        monkeypatch.setattr(device_module.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(device_module.torch, "npu", FakeNpuRuntime(), raising=False)
+
+        caps = detect_platform_capabilities(
+            device_index=99,
+            probe_hooks=PlatformProbeHooks(
+                probe_distributed=lambda kind: {
+                    "hccl_available": True,
+                    "nccl_available": False,
+                    "distributed_backends": ("hccl",),
+                },
+                probe_native_extensions=lambda: {"_C": False, "_C_npu": True},
+                env={},
+                read_text=lambda p: None,
+                run_command=lambda cmd, timeout: None,
+            ),
+        )
+
+        assert probed_out_of_range["called"] is False
+        assert caps.device.device_index == 99
+        assert caps.device.visible_device_count == 2
+        assert caps.device.is_known_soc is False
+        assert caps.device.soc_model == "unknown"
+        assert caps.device.total_memory_bytes is None
+        assert caps.supports("bf16") is False
+        assert caps.supports("fp16") is False
+        assert caps.supports("fp32") is False
+        assert caps.supports("cube_gemm") is False
+        assert caps.capabilities == CapabilityFlags()
+
+        # Also fails closed when a custom probe_device hook returns an out-of-range index.
+        caps_hook = detect_platform_capabilities(
+            device_index=99,
+            probe_hooks=_make_ascend_hooks(
+                raw_device_name="Ascend910B2C",
+                visible_device_count=2,
+            ),
+        )
+        assert caps_hook.supports("bf16") is False
+        assert caps_hook.capabilities == CapabilityFlags()
 
     @pytest.mark.parametrize(
         ("raw_name", "soc_version"),
@@ -635,6 +1224,114 @@ class TestCodexReviewRegressions:
         assert caps.supports("bf16") is False
         assert caps.capabilities == CapabilityFlags()
 
+    def test_p1_4_live_runtime_cann_and_driver_override_env_and_update_cache_key_and_fp8(
+        self,
+        monkeypatch,
+    ):
+        runtime_state = {"cann": "8.1", "driver": "24.1"}
+
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_torch_npu.__version__ = "2.5.1"  # type: ignore[attr-defined]
+        fake_npu_sub = ModuleType("torch_npu.npu")
+        fake_npu_sub.get_cann_version = lambda: runtime_state["cann"]  # type: ignore[attr-defined]
+        fake_npu_sub.get_driver_version = (  # type: ignore[attr-defined]
+            lambda: runtime_state["driver"]
+        )
+        fake_torch_npu.npu = fake_npu_sub  # type: ignore[attr-defined]
+
+        class FakeProps:
+            name = "Ascend910_9599"
+            total_memory = 128 * GIB
+
+        class FakeNpuRuntime:
+            NPUGraph = object
+
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 1
+
+            @staticmethod
+            def current_device():
+                return 0
+
+            @staticmethod
+            def get_soc_version():
+                return "dav_c310"
+
+            @staticmethod
+            def get_device_name(idx: int):
+                return "Ascend910_9599"
+
+            @staticmethod
+            def get_device_properties(idx: int):
+                return FakeProps()
+
+        class FakeNpuDevice:
+            type = "npu"
+
+        real_device = device_module.torch.device
+        monkeypatch.setattr(device_module, "is_musa_available", lambda: False)
+        monkeypatch.setattr(device_module.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(device_module.torch, "npu", FakeNpuRuntime(), raising=False)
+        monkeypatch.setattr(
+            device_module.torch,
+            "device",
+            lambda value: FakeNpuDevice() if value == "npu" else real_device(value),
+        )
+        # Pin env var at 8.2 with no version files and no CLI commands.
+        monkeypatch.setenv("ASCEND_CANN_VERSION", "8.2")
+        monkeypatch.setenv("CANN_VERSION", "8.2")
+        monkeypatch.delenv("ASCEND_TOOLKIT_HOME", raising=False)
+        monkeypatch.delenv("ASCEND_HOME_PATH", raising=False)
+        monkeypatch.delenv("ASCEND_OPP_PATH", raising=False)
+
+        no_io_hooks = PlatformProbeHooks(
+            probe_distributed=lambda kind: {
+                "hccl_available": True,
+                "nccl_available": False,
+                "distributed_backends": ("hccl",),
+            },
+            probe_native_extensions=lambda: {"_C": False, "_C_npu": True},
+            env={"ASCEND_CANN_VERSION": "8.2", "CANN_VERSION": "8.2"},
+            read_text=lambda p: None,
+            run_command=lambda cmd, timeout: None,
+        )
+
+        # Phase 1: live runtime 8.1 / 24.1 (must NOT be shadowed by env 8.2 -> fp8=False).
+        ctx = DeviceContext()
+        assert ctx.backend_version == "8.1"
+
+        caps_81 = detect_platform_capabilities(probe_hooks=no_io_hooks)
+        assert caps_81.software.cann_version == "8.1"
+        assert caps_81.software.driver_version == "24.1"
+        assert caps_81.supports("fp8") is False
+
+        ctx_caps_81 = ctx.get_capabilities()
+        assert ctx_caps_81.software.cann_version == "8.1"
+        assert ctx_caps_81.software.driver_version == "24.1"
+        assert ctx_caps_81.supports("fp8") is False
+
+        # Phase 2: live runtime changes 8.1/24.1 -> 8.3/25.1 while env remains 8.2.
+        runtime_state["cann"] = "8.3"
+        runtime_state["driver"] = "25.1"
+
+        caps_83 = detect_platform_capabilities(probe_hooks=no_io_hooks)
+        assert caps_83.software.cann_version == "8.3"
+        assert caps_83.software.driver_version == "25.1"
+        assert caps_83.supports("fp8") is True
+        assert caps_83.cache_key() != caps_81.cache_key()
+
+        ctx_caps_83 = ctx.get_capabilities()
+        assert ctx_caps_83.software.cann_version == "8.3"
+        assert ctx_caps_83.software.driver_version == "25.1"
+        assert ctx_caps_83.supports("fp8") is True
+        assert ctx_caps_83.cache_key() != ctx_caps_81.cache_key()
+
     def test_p2_5_exact_byte_memory_threshold_rejects_one_byte_below_64_gib(self):
         caps_minus_one = _make_ascend_caps(
             raw_device_name="Ascend910B2C",
@@ -653,6 +1350,53 @@ class TestCodexReviewRegressions:
         assert res_minus_one.missing_capabilities == ("min_memory_gb",)
         assert str(64 * GIB - 1) in res_minus_one.reasons[0]
         assert res_exact.supported is True
+
+    def test_p2_6_failed_musa_probe_fails_closed_with_bf16_false(self, monkeypatch):
+        class BrokenMusaProbe:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 1
+
+            @staticmethod
+            def current_device():
+                return 0
+
+            @staticmethod
+            def get_device_name(idx: int):
+                raise RuntimeError("musa driver query failed")
+
+            @staticmethod
+            def get_device_properties(idx: int):
+                raise RuntimeError("musa properties query failed")
+
+        monkeypatch.setitem(sys.modules, "torch_musa", ModuleType("torch_musa"))
+        monkeypatch.setattr(device_module.torch, "musa", BrokenMusaProbe(), raising=False)
+
+        caps = detect_platform_capabilities(
+            probe_hooks=PlatformProbeHooks(
+                detect_device_kind=lambda: "musa",
+                probe_torch_npu=lambda: {"installed": False, "npu_available": False},
+                probe_cann_version=lambda: None,
+                probe_distributed=lambda kind: {
+                    "hccl_available": False,
+                    "nccl_available": False,
+                    "distributed_backends": (),
+                },
+                probe_native_extensions=lambda: {"_C": False, "_C_npu": False},
+            )
+        )
+
+        assert caps.device_kind == "musa"
+        assert caps.device.is_known_soc is False
+        assert caps.device.soc_model == "unknown"
+        assert caps.supports("bf16") is False
+        assert caps.supports("fp16") is False
+        assert caps.supports("fp32") is False
+        assert caps.capabilities == CapabilityFlags()
 
     def test_p2_7_constants_submodule_is_not_shadowed_by_package_init(self):
         import rl_engine.platforms
@@ -736,6 +1480,342 @@ class TestCodexSecondReviewRegressions:
         assert normalize_ascend_soc_version(222) == "Ascend910B3"
         assert classify_ascend_soc("Ascend910B3", 222).soc_model == "ascend910b3"
         assert classify_ascend_soc("Ascend910B2C", 222).is_known_soc is False
+
+    def test_p1_1_runtime_integer_soc_version_probe(self, monkeypatch):
+        # End-to-end runtime probe where torch.npu.get_soc_version() returns ints 222 / 253 / 999.
+        soc_state: dict[str, Any] = {"name": "Ascend910B2C", "code": 222}
+
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_torch_npu.__version__ = "2.5.1"  # type: ignore[attr-defined]
+        fake_npu_sub = ModuleType("torch_npu.npu")
+        fake_npu_sub.get_cann_version = lambda: "8.1.RC1"  # type: ignore[attr-defined]
+        fake_torch_npu.npu = fake_npu_sub  # type: ignore[attr-defined]
+
+        class FakeProps:
+            def __init__(self, name: str):
+                self.name = name
+                self.total_memory = 64 * GIB
+
+        class FakeNpuRuntime:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 1
+
+            @staticmethod
+            def current_device():
+                return 0
+
+            @staticmethod
+            def get_soc_version():
+                return soc_state["code"]
+
+            @staticmethod
+            def get_device_name(idx: int):
+                return soc_state["name"]
+
+            @staticmethod
+            def get_device_properties(idx: int):
+                return FakeProps(soc_state["name"])
+
+        monkeypatch.setattr(device_module.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(device_module.torch, "npu", FakeNpuRuntime(), raising=False)
+
+        no_io = PlatformProbeHooks(
+            probe_distributed=lambda kind: {
+                "hccl_available": True,
+                "nccl_available": False,
+                "distributed_backends": ("hccl",),
+            },
+            probe_native_extensions=lambda: {"_C": False, "_C_npu": True},
+            env={},
+            read_text=lambda p: None,
+            run_command=lambda cmd, timeout: None,
+        )
+
+        caps_b2c = detect_platform_capabilities(probe_hooks=no_io)
+        assert caps_b2c.soc_model == "ascend910b2c"
+        assert caps_b2c.device.is_known_soc is True
+        assert caps_b2c.supports("bf16") is True
+        assert caps_b2c.supports("supernode_interconnect") is False
+
+        soc_state.update(name="Ascend910_9382", code=253)
+        caps_9382 = detect_platform_capabilities(probe_hooks=no_io)
+        assert caps_9382.soc_model == "ascend910_9382"
+        assert caps_9382.chip_family == "ascend_910c"
+        assert caps_9382.supports("bf16") is True
+        assert caps_9382.supports("supernode_interconnect") is True
+
+        # Conflict: 910B2C name with 253 (910_9382) integer code fails closed.
+        soc_state.update(name="Ascend910B2C", code=253)
+        caps_conflict = detect_platform_capabilities(probe_hooks=no_io)
+        assert caps_conflict.soc_model == "unknown"
+        assert caps_conflict.supports("bf16") is False
+        assert caps_conflict.capabilities == CapabilityFlags()
+
+        # Unknown integer code 999 fails closed.
+        soc_state.update(name="Ascend910B2C", code=999)
+        caps_unknown_code = detect_platform_capabilities(probe_hooks=no_io)
+        assert caps_unknown_code.soc_model == "unknown"
+        assert caps_unknown_code.capabilities == CapabilityFlags()
+
+        # Runtime SocVersion IntEnum on torch_npu takes priority over fallback table.
+        class RuntimeSocVersion(IntEnum):
+            Ascend910B3 = 777
+
+        fake_npu_sub.SocVersion = RuntimeSocVersion  # type: ignore[attr-defined]
+        soc_state.update(name="Ascend910B3", code=777)
+        caps_runtime_enum = detect_platform_capabilities(probe_hooks=no_io)
+        assert caps_runtime_enum.soc_model == "ascend910b3"
+        assert caps_runtime_enum.supports("bf16") is True
+
+    def test_p1_2_driver_version_from_get_cann_version_driver_only(self, monkeypatch):
+        state = {"cann": "8.1", "driver": "24.1"}
+
+        def fake_get_cann_version(module: str = "CANN") -> str:
+            if module == "DRIVER":
+                return state["driver"]
+            if module == "CANN":
+                return state["cann"]
+            return ""
+
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_torch_npu.__version__ = "2.5.1"  # type: ignore[attr-defined]
+        fake_npu_sub = ModuleType("torch_npu.npu")
+        fake_npu_sub.get_cann_version = fake_get_cann_version  # type: ignore[attr-defined]
+        fake_torch_npu.npu = fake_npu_sub  # type: ignore[attr-defined]
+
+        class FakeProps:
+            name = "Ascend910B2C"
+            total_memory = 64 * GIB
+
+        class FakeNpuRuntime:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 1
+
+            @staticmethod
+            def current_device():
+                return 0
+
+            @staticmethod
+            def get_soc_version():
+                return 222
+
+            @staticmethod
+            def get_device_name(idx: int):
+                return "Ascend910B2C"
+
+            @staticmethod
+            def get_device_properties(idx: int):
+                return FakeProps()
+
+        class FakeNpuDevice:
+            type = "npu"
+
+        real_device = device_module.torch.device
+        monkeypatch.setattr(device_module, "is_musa_available", lambda: False)
+        monkeypatch.setattr(device_module.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(device_module.torch, "npu", FakeNpuRuntime(), raising=False)
+        monkeypatch.setattr(
+            device_module.torch,
+            "device",
+            lambda value: FakeNpuDevice() if value == "npu" else real_device(value),
+        )
+
+        no_io = PlatformProbeHooks(
+            probe_distributed=lambda kind: {
+                "hccl_available": True,
+                "nccl_available": False,
+                "distributed_backends": ("hccl",),
+            },
+            probe_native_extensions=lambda: {"_C": False, "_C_npu": True},
+            env={},
+            read_text=lambda p: None,
+            run_command=lambda cmd, timeout: None,
+        )
+
+        ctx = DeviceContext()
+        caps_24 = detect_platform_capabilities(probe_hooks=no_io)
+        ctx_caps_24 = ctx.get_capabilities()
+        assert caps_24.software.driver_version == "24.1"
+        assert ctx_caps_24.software.driver_version == "24.1"
+
+        state["driver"] = "25.1"
+        caps_25 = detect_platform_capabilities(probe_hooks=no_io)
+        ctx_caps_25 = ctx.get_capabilities()
+        assert caps_25.software.driver_version == "25.1"
+        assert caps_25.cache_key() != caps_24.cache_key()
+        assert ctx_caps_25.software.driver_version == "25.1"
+        assert ctx_caps_25.cache_key() != ctx_caps_24.cache_key()
+
+    def test_p1_3_device_context_switch_failure_does_not_mix_card1_with_card0_c310_fp8(
+        self,
+        monkeypatch,
+    ):
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_torch_npu.__version__ = "2.5.1"  # type: ignore[attr-defined]
+        fake_npu_sub = ModuleType("torch_npu.npu")
+        fake_npu_sub.get_cann_version = lambda: "8.3.RC1"  # type: ignore[attr-defined]
+        fake_torch_npu.npu = fake_npu_sub  # type: ignore[attr-defined]
+
+        class FakeDeviceScope:
+            def __init__(self, idx: int):
+                self._idx = idx
+
+            def __enter__(self):
+                if self._idx == 1:
+                    raise RuntimeError("failed to switch context to NPU 1")
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class FakeProps:
+            def __init__(self, name: str, total_memory: int):
+                self.name = name
+                self.total_memory = total_memory
+
+        class FakeNpuRuntime:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return 2
+
+            @staticmethod
+            def current_device():
+                return 0
+
+            @staticmethod
+            def device(idx: int):
+                return FakeDeviceScope(idx)
+
+            @staticmethod
+            def get_soc_version():
+                # Current device is card 0 (dav_c310).
+                return "dav_c310"
+
+            @staticmethod
+            def get_device_name(idx: int):
+                return "Ascend910_9599" if idx == 0 else "Ascend910B4"
+
+            @staticmethod
+            def get_device_properties(idx: int):
+                if idx == 0:
+                    return FakeProps("Ascend910_9599", 128 * GIB)
+                return FakeProps("Ascend910B4", 16 * GIB)
+
+        monkeypatch.setattr(device_module.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(device_module.torch, "npu", FakeNpuRuntime(), raising=False)
+
+        no_io = PlatformProbeHooks(
+            probe_distributed=lambda kind: {
+                "hccl_available": True,
+                "nccl_available": False,
+                "distributed_backends": ("hccl",),
+            },
+            probe_native_extensions=lambda: {"_C": False, "_C_npu": True},
+            env={},
+            read_text=lambda p: None,
+            run_command=lambda cmd, timeout: None,
+        )
+
+        # Card 0 succeeds and gets dav_c310 + FP8.
+        caps_0 = detect_platform_capabilities(device_index=0, probe_hooks=no_io)
+        assert caps_0.architecture == "dav_c310"
+        assert caps_0.device.memory_gb == 128.0
+        assert caps_0.supports("fp8") is True
+
+        # Card 1 switch fails -> MUST fail closed and NEVER mix 16 GiB with card 0's dav_c310/FP8.
+        caps_1 = detect_platform_capabilities(device_index=1, probe_hooks=no_io)
+        assert caps_1.device.device_index == 1
+        assert caps_1.device.is_known_soc is False
+        assert caps_1.soc_model == "unknown"
+        assert caps_1.architecture == "unknown"
+        assert caps_1.device.total_memory_bytes is None
+        assert caps_1.supports("fp8") is False
+        assert caps_1.supports("bf16") is False
+        assert caps_1.capabilities == CapabilityFlags()
+
+    def test_p2_4_visible_device_count_drop_2_to_0_stays_0_after_refresh(self, monkeypatch):
+        visible_state = {"count": 2}
+
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_torch_npu.__version__ = "2.5.1"  # type: ignore[attr-defined]
+        fake_npu_sub = ModuleType("torch_npu.npu")
+        fake_npu_sub.get_cann_version = lambda: "8.1.RC1"  # type: ignore[attr-defined]
+        fake_torch_npu.npu = fake_npu_sub  # type: ignore[attr-defined]
+
+        class FakeProps:
+            name = "Ascend910B2C"
+            total_memory = 64 * GIB
+
+        class FakeNpuRuntime:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def device_count():
+                return visible_state["count"]
+
+            @staticmethod
+            def current_device():
+                return 0
+
+            @staticmethod
+            def get_soc_version():
+                return 222
+
+            @staticmethod
+            def get_device_name(idx: int):
+                return "Ascend910B2C"
+
+            @staticmethod
+            def get_device_properties(idx: int):
+                return FakeProps()
+
+        class FakeNpuDevice:
+            type = "npu"
+
+        real_device = device_module.torch.device
+        monkeypatch.setattr(device_module, "is_musa_available", lambda: False)
+        monkeypatch.setattr(device_module.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(device_module.torch, "npu", FakeNpuRuntime(), raising=False)
+        monkeypatch.setattr(
+            device_module.torch,
+            "device",
+            lambda value: FakeNpuDevice() if value == "npu" else real_device(value),
+        )
+
+        ctx = DeviceContext()
+        initial = ctx.get_capabilities()
+        assert initial.device.visible_device_count == 2
+        assert initial.supports("bf16") is True
+
+        # Visible device count drops 2 -> 0, refresh, then read again without refresh.
+        visible_state["count"] = 0
+        refreshed = ctx.get_capabilities(refresh=True)
+        assert refreshed.device.visible_device_count == 0
+        assert refreshed.supports("bf16") is False
+
+        subsequent = ctx.get_capabilities()
+        assert subsequent.device.visible_device_count == 0
+        assert subsequent.supports("bf16") is False
 
     def test_p2_5_version_parser_rejects_trailing_garbage_and_disables_fp8(self):
         for malformed in ("8.2garbage", "8.2.garbage", "8.2 extra", "8.2.rc", "abc8.2"):
@@ -821,3 +1901,238 @@ class TestCodexSecondReviewRegressions:
             True,
         )
         assert _classify_musa_device(None, "mp_31") == ("mp_31", "musa_gpu", "mp_31", "mp_31", True)
+
+
+class TestCodexFinalWrapUpRegressions:
+    """Explicit regression tests for the final 2 P2 wrap-up counterexamples."""
+
+    def test_p2_1_version_files_enforce_whole_value_validation_on_ascend950(self):
+        def _probe_with_install_info(info_text: str, smi_board_out: Optional[str] = None):
+            fake_files = {
+                "/opt/ascend/toolkit/ascend_toolkit_install.info": info_text,
+            }
+            return detect_platform_capabilities(
+                probe_hooks=PlatformProbeHooks(
+                    detect_device_kind=lambda: "npu",
+                    probe_device=lambda kind, idx: {
+                        "raw_device_name": "Ascend950",
+                        "soc_version": 260,
+                        "device_index": 0,
+                        "visible_device_count": 1,
+                        "total_memory_bytes": 128 * GIB,
+                    },
+                    probe_torch_npu=lambda: {
+                        "installed": True,
+                        "version": "2.5.1",
+                        "cann_version": None,
+                        "driver_version": None,
+                        "firmware_version": None,
+                        "npu_available": True,
+                        "acl_graph_api_available": True,
+                    },
+                    probe_distributed=lambda kind: {
+                        "hccl_available": True,
+                        "nccl_available": False,
+                        "distributed_backends": ("hccl",),
+                    },
+                    probe_native_extensions=lambda: {"_C": False, "_C_npu": True},
+                    env={"ASCEND_TOOLKIT_HOME": "/opt/ascend/toolkit"},
+                    read_text=lambda p: fake_files.get(str(p)),
+                    run_command=lambda cmd, timeout: smi_board_out,
+                    python_version="3.11.9",
+                    torch_version="2.5.1",
+                )
+            )
+
+        caps_valid = _probe_with_install_info("Version=8.2\n")
+        assert caps_valid.soc_model == "ascend950"
+        assert caps_valid.software.cann_version == "8.2"
+        assert caps_valid.supports("fp8") is True
+
+        for malformed_line in (
+            "Version=8.2garbage\n",
+            "Version=junk8.2\n",
+            'Version="8.2garbage"\n',
+            "runtime_running_version=[7.6.0.1.220:8.2garbage]\n",
+        ):
+            caps_bad = _probe_with_install_info(malformed_line)
+            assert caps_bad.soc_model == "ascend950"
+            assert caps_bad.software.cann_version is None
+            assert caps_bad.supports("fp8") is False
+            assert caps_bad.supports("acl_graph_capture") is False
+            assert caps_bad.fingerprint() != caps_valid.fingerprint()
+            assert caps_bad.cache_key() != caps_valid.cache_key()
+
+        # Malformed npu-smi driver/firmware values are also rejected by whole-value validation.
+        caps_bad_smi = _probe_with_install_info(
+            "Version=8.2\n",
+            smi_board_out=(
+                "Software Version : 24.1garbage\n" "Firmware Version : junk7.5.0.1.129\n"
+            ),
+        )
+        assert caps_bad_smi.software.driver_version is None
+        assert caps_bad_smi.software.firmware_version is None
+
+    def test_p2_3_strict_field_allowlist_and_balanced_quote_pairs(self):
+        def _probe_install_info(info_text: str):
+            fake_files = {
+                "/opt/ascend/toolkit/ascend_toolkit_install.info": info_text,
+            }
+            return detect_platform_capabilities(
+                probe_hooks=PlatformProbeHooks(
+                    detect_device_kind=lambda: "npu",
+                    probe_device=lambda kind, idx: {
+                        "raw_device_name": "Ascend950",
+                        "soc_version": 260,
+                        "device_index": 0,
+                        "visible_device_count": 1,
+                        "total_memory_bytes": 128 * GIB,
+                    },
+                    probe_torch_npu=lambda: {
+                        "installed": True,
+                        "version": "2.5.1",
+                        "cann_version": None,
+                        "driver_version": None,
+                        "firmware_version": None,
+                        "npu_available": True,
+                        "acl_graph_api_available": True,
+                    },
+                    probe_distributed=lambda kind: {
+                        "hccl_available": True,
+                        "nccl_available": False,
+                        "distributed_backends": ("hccl",),
+                    },
+                    probe_native_extensions=lambda: {"_C": False, "_C_npu": True},
+                    env={"ASCEND_TOOLKIT_HOME": "/opt/ascend/toolkit"},
+                    read_text=lambda p: fake_files.get(str(p)),
+                    run_command=lambda cmd, timeout: None,
+                    python_version="3.11.9",
+                    torch_version="2.5.1",
+                )
+            )
+
+        # Mixed-field file: invalid Version must NOT fall through to DriverVersion=24.1.
+        caps_mixed_bad = _probe_install_info("Version=8.2garbage\nDriverVersion=24.1\n")
+        assert caps_mixed_bad.software.cann_version is None
+        assert caps_mixed_bad.supports("fp8") is False
+
+        # DriverVersion alone in CANN install info must NOT be treated as CANN version.
+        caps_driver_only = _probe_install_info("DriverVersion=24.1\n")
+        assert caps_driver_only.software.cann_version is None
+        assert caps_driver_only.supports("fp8") is False
+
+        # Valid control: Version=8.2 paired with DriverVersion=24.1 parses CANN=8.2 cleanly.
+        caps_mixed_valid = _probe_install_info("Version=8.2\nDriverVersion=24.1\n")
+        assert caps_mixed_valid.software.cann_version == "8.2"
+        assert caps_mixed_valid.supports("fp8") is True
+
+        # Unbalanced or mismatched quotes MUST be rejected.
+        for bad_quoted in ('Version="8.2\n', 'Version=8.2"\n', "Version='8.2\"\n"):
+            caps_unbalanced = _probe_install_info(bad_quoted)
+            assert caps_unbalanced.software.cann_version is None
+            assert caps_unbalanced.supports("fp8") is False
+
+        # Valid matched-quote controls are accepted cleanly.
+        for good_quoted in ('Version="8.2"\n', "Version='8.2'\n"):
+            caps_balanced = _probe_install_info(good_quoted)
+            assert caps_balanced.software.cann_version == "8.2"
+            assert caps_balanced.supports("fp8") is True
+
+    def test_p2_2_pinned_npu_disappearing_is_available_false_stays_npu_with_zero_caps(
+        self,
+        monkeypatch,
+    ):
+        npu_state = {"available": True, "count": 2}
+
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_torch_npu.__version__ = "2.5.1"  # type: ignore[attr-defined]
+        fake_npu_sub = ModuleType("torch_npu.npu")
+        fake_npu_sub.get_cann_version = lambda: "8.1.RC1"  # type: ignore[attr-defined]
+        fake_torch_npu.npu = fake_npu_sub  # type: ignore[attr-defined]
+
+        class FakeProps:
+            name = "Ascend910B2C"
+            total_memory = 64 * GIB
+
+        class FakeNpuRuntime:
+            @staticmethod
+            def is_available():
+                return npu_state["available"]
+
+            @staticmethod
+            def device_count():
+                return npu_state["count"]
+
+            @staticmethod
+            def current_device():
+                return 0
+
+            @staticmethod
+            def get_soc_version():
+                return 222
+
+            @staticmethod
+            def get_device_name(idx: int):
+                return "Ascend910B2C"
+
+            @staticmethod
+            def get_device_properties(idx: int):
+                return FakeProps()
+
+        class FakeNpuDevice:
+            type = "npu"
+
+        real_device = device_module.torch.device
+        monkeypatch.setattr(device_module, "is_musa_available", lambda: False)
+        monkeypatch.setattr(device_module.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+        monkeypatch.setattr(device_module.torch, "npu", FakeNpuRuntime(), raising=False)
+        monkeypatch.setattr(
+            device_module.torch,
+            "device",
+            lambda value: FakeNpuDevice() if value == "npu" else real_device(value),
+        )
+
+        # Pinned NPU DeviceContext starts with 2 visible devices.
+        ctx = DeviceContext()
+        assert ctx.device_type == "npu"
+
+        initial = ctx.get_capabilities()
+        assert initial.device_kind == "npu"
+        assert initial.device.visible_device_count == 2
+        assert initial.supports("bf16") is True
+
+        # NPU disappears: both device_count drops to 0 AND is_available() becomes False.
+        npu_state["count"] = 0
+        npu_state["available"] = False
+
+        refreshed = ctx.get_capabilities(refresh=True)
+        assert refreshed.device_kind == "npu"
+        assert refreshed.device.visible_device_count == 0
+        assert refreshed.device.is_known_soc is False
+        assert refreshed.supports("bf16") is False
+        assert refreshed.supports("fp16") is False
+        assert refreshed.supports("fp32") is False
+        assert refreshed.supports("fp8") is False
+        assert refreshed.supports("cube_gemm") is False
+        assert refreshed.capabilities == CapabilityFlags()
+
+        # Subsequent non-refresh read stays NPU with count=0 and zero capabilities (no CPU hit).
+        subsequent = ctx.get_capabilities()
+        assert subsequent.device_kind == "npu"
+        assert subsequent.device.visible_device_count == 0
+        assert subsequent.supports("bf16") is False
+        assert subsequent.capabilities == CapabilityFlags()
+        assert all(snap.device_kind == "npu" for snap in ctx._capabilities_cache.values())
+
+        # Explicit device_kind="npu" also stays NPU and fails closed without falling back to CPU.
+        explicit_npu = detect_platform_capabilities(device_kind="npu")
+        assert explicit_npu.device_kind == "npu"
+        assert explicit_npu.device.visible_device_count == 0
+        assert explicit_npu.supports("bf16") is False
+        assert explicit_npu.capabilities == CapabilityFlags()
+
+        explicit_helper = get_platform_capabilities(device_kind="npu")
+        assert explicit_helper.device_kind == "npu"
+        assert explicit_helper.device.visible_device_count == 0
+        assert explicit_helper.capabilities == CapabilityFlags()
